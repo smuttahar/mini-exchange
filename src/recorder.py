@@ -1,60 +1,81 @@
-
 import gzip
 import json
-from pathlib import Path
+import time
 from datetime import datetime
-
-
-DATA_DIR = Path("data/raw")
-DATA_DIR.mkdir(parents=True, exist_ok=True)
+from pathlib import Path
 
 
 class HourlyRecorder:
+    """Write timestamped market-data and connection records to hourly gzip JSONL files."""
 
-    def __init__(self):
+    def __init__(
+        self,
+        data_dir=Path("data/raw"),
+        flush_interval_seconds=1.0,
+        monotonic_clock=None,
+        wall_clock=None,
+    ):
+        if flush_interval_seconds <= 0:
+            raise ValueError("flush_interval_seconds must be positive")
+
+        self.data_dir = Path(data_dir)
+        self.flush_interval_seconds = float(flush_interval_seconds)
+        self._monotonic = monotonic_clock or time.monotonic
+        self._wall_clock = wall_clock or (lambda: datetime.now().astimezone())
+
         self.file = None
         self.current_hour = None
+        self._last_flush = None
 
-    def write(self, raw_message):
-
-        # Get current local time
-        now = datetime.now().astimezone()
-
-        # Generate hourly filename
+    def _open_file_for_time(self, now):
         hour = now.strftime("%Y-%m-%d_%H")
 
-        # Create a new file if the hour has changed
-        if hour != self.current_hour:
+        if hour == self.current_hour:
+            return
 
-            self.close()
+        self.close()
+        self.data_dir.mkdir(parents=True, exist_ok=True)
 
-            filename = f"coinbase_btc_usd_{hour}.jsonl.gz"
-            filepath = DATA_DIR / filename
+        filename = f"coinbase_btc_usd_{hour}.jsonl.gz"
+        filepath = self.data_dir / filename
 
-            self.file = gzip.open(
-                filepath,
-                "at",
-                encoding="utf-8"
-            )
+        self.file = gzip.open(filepath, "at", encoding="utf-8")
+        self.current_hour = hour
+        self._last_flush = self._monotonic()
 
-            self.current_hour = hour
+    def _write_record(self, record):
+        now = self._wall_clock()
+        self._open_file_for_time(now)
 
-            print(f"Recording to: {filepath}")
+        record["received_at"] = now.isoformat()
+        self.file.write(json.dumps(record, separators=(",", ":")) + "\n")
 
-        # Create a record containing timestamp and raw message
-        record = {
-            "received_at": now.isoformat(),
-            "raw_message": raw_message
-        }
+        current_time = self._monotonic()
+        if current_time - self._last_flush >= self.flush_interval_seconds:
+            self.flush()
+            self._last_flush = current_time
 
-        # Write the record as one JSON line
-        self.file.write(json.dumps(record) + "\n")
+    def write(self, raw_message):
+        """Record one raw WebSocket message."""
+        self._write_record({
+            "record_type": "market_data",
+            "raw_message": raw_message,
+        })
 
-        # Flush data to disk
-        self.file.flush()
+    def write_connection_started(self):
+        """Record that a new WebSocket connection has been established."""
+        self._write_record({
+            "record_type": "connection_started",
+        })
+
+    def flush(self):
+        if self.file is not None:
+            self.file.flush()
 
     def close(self):
-
         if self.file is not None:
+            self.flush()
             self.file.close()
             self.file = None
+            self.current_hour = None
+            self._last_flush = None
