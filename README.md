@@ -21,7 +21,7 @@ The long-term objective is to build a reliable architecture that can eventually 
 
 ## Current Status
 
-**Completed: Week 1 — Market Data, Matching Engine, and Hardening**
+**Week 1 — Core implementation and hardening**
 
 | Component | Status |
 |---|---|
@@ -29,7 +29,7 @@ The long-term objective is to build a reliable architecture that can eventually 
 | Level 2 market-data subscription | Complete |
 | Persistent compressed market-data recorder | Complete |
 | Automatic reconnection with exponential backoff | Complete |
-| Sequence-gap detection | Complete |
+| Sequence-gap detection | Implemented; validation pending |
 | Basic limit order book | Complete |
 | Price-time priority matching | Complete |
 | Partial fills and market orders | Complete |
@@ -39,8 +39,13 @@ The long-term objective is to build a reliable architecture that can eventually 
 | Configurable instrument increments | Complete |
 | Recorder and order-book tests | Complete |
 | 100,000-operation stress test | Complete |
+| Matching correctness regression tests | Complete |
+| Immutable and hashable instrument configuration | Complete |
+| Continuous historical data collection | Pending |
 
-The current automated test suite contains **33 passing tests**.
+The current automated test suite contains **42 passing tests**.
+
+The matching engine and recorder have undergone an initial hardening pass. Continuous market-data collection and sequence-gap investigation remain outstanding before Week 1 is fully closed.
 
 The project has not yet implemented historical replay, a backtesting engine, or a market-making strategy.
 
@@ -88,6 +93,8 @@ mini-exchange/
 **`market_data.py`**
 
 Connects to Coinbase Advanced Trade's public WebSocket API, subscribes to BTC-USD Level 2 market data and heartbeats, records incoming messages, and monitors sequence numbers.
+
+Reconnect backoff is reset only after the first actual Level 2 market-data message, rather than immediately after a successful socket connection.
 
 **`recorder.py`**
 
@@ -157,6 +164,73 @@ Older recorded messages without a `record_type` remain distinguishable through t
 
 Data and logs are excluded from Git through `.gitignore`.
 
+### Continuous Data Collection
+
+Continuous market-data collection is an important prerequisite for Week 2.
+
+A few minutes of data are not sufficient for meaningful historical replay, market statistics, or calibration. The immediate objective is to accumulate a longer uninterrupted recording, beginning with an overnight session.
+
+#### Start the recorder
+
+Open PowerShell in the project directory, activate the virtual environment, and run:
+
+```powershell
+.venv\Scripts\Activate.ps1
+python -m src.market_data
+```
+
+The recorder will:
+
+1. Connect to Coinbase Advanced Trade.
+2. Subscribe to BTC-USD Level 2 data.
+3. Record incoming messages.
+4. Write compressed JSONL files under `data/raw/`.
+5. Reconnect automatically when the connection closes or encounters a recoverable error.
+
+#### Prevent Windows from sleeping overnight
+
+Keep the laptop plugged into power.
+
+In Windows 11:
+
+1. Open **Settings**.
+2. Go to **System → Power & battery → Screen and sleep**.
+3. Set the sleep timeout for **When plugged in** to **Never** for the recording session.
+4. The display can still turn off; the important setting is that the laptop does not enter sleep.
+
+Restore your normal sleep setting after recording.
+
+Do not close the laptop lid unless you have configured its plugged-in lid action to prevent sleep.
+
+#### Stop recording
+
+Use:
+
+```text
+Ctrl+C
+```
+
+Allow the program to shut down cleanly so the recorder can flush and close its current file.
+
+#### Verify the recorded data
+
+In a separate PowerShell window, inspect the files:
+
+```powershell
+Get-ChildItem data\raw
+```
+
+Check their sizes:
+
+```powershell
+Get-ChildItem data\raw\*.gz |
+    Select-Object Name, Length, LastWriteTime
+```
+
+The files should grow while recording is active.
+
+Do not delete previous recordings. We need to retain the data for replay and validation.
+
 ---
 
 ## Order Book Design
@@ -203,6 +277,8 @@ A quantity of 0.5 BTC is represented internally as 50,000,000 quantity units.
 
 `InstrumentConfig` allows different tick sizes and quantity increments for other instruments.
 
+Instrument configurations are immutable and hashable.
+
 Decimal values are used at the public interface, while integer values are used for internal matching and accounting. Values that do not align with the configured increments are rejected.
 
 ### Trade Records
@@ -217,6 +293,8 @@ Trade records include:
 - Sell order ID
 - Event timestamp
 - Aggressor side
+
+Trade records are immutable and hashable.
 
 The order book does not maintain an ever-growing historical trade list. This keeps execution results separate from long-term trade storage.
 
@@ -274,19 +352,26 @@ Use `Ctrl+C` to stop recording cleanly.
 
 The project uses pytest.
 
-Current tests cover:
+The current suite contains **42 passing test cases**.
+
+Tests cover:
 
 - Sequence initialization and gap detection.
 - WebSocket connection behavior.
+- Reconnect callback behavior.
 - Recorder timestamps and connection markers.
 - Periodic flushing and hourly rotation.
 - Limit and market order matching.
 - Partial fills.
 - FIFO execution priority.
+- Execution at the resting order's price.
+- Buy and sell limit-price protection.
+- Exact fills.
 - Order cancellation.
 - Order ID reuse prevention.
 - Instrument configuration and increment validation.
 - Trade timestamps and aggressor-side tracking.
+- Trade immutability and hashability.
 - Order-book invariants.
 - A deterministic 100,000-operation randomized stress test.
 
@@ -311,8 +396,10 @@ The initial development plan spans 30 days.
 - Implement matching and partial fills.
 - Add cancellation and invariant checks.
 - Harden the recorder and matching engine.
+- Accumulate continuous market-data recordings.
+- Investigate sequence-gap warnings using a longer recording.
 
-**Status: Complete.**
+**Core implementation: Complete. Data collection and final validation: Pending.**
 
 ### Week 2 — Historical Replay and Calibration
 
@@ -388,7 +475,7 @@ The project is currently developed on:
 
 Repository:
 
-[https://github.com/smuttahar/mini-exchange](https://github.com/smuttahar/mini-exchange)
+https://github.com/smuttahar/mini-exchange
 
 ---
 
