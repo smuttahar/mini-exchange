@@ -1,3 +1,4 @@
+
 import asyncio
 import json
 import logging
@@ -42,13 +43,17 @@ class SequenceGapDetector:
             if current_sequence > self.previous_sequence + 1:
                 gap = (self.previous_sequence, current_sequence)
 
-        # Always update, including the first observed sequence.
         self.previous_sequence = current_sequence
         return gap
 
 
-async def connect_and_record(recorder, on_connected=None):
-    """Connect once, subscribe, and record until the connection ends."""
+async def connect_and_record(recorder, on_first_market_data=None):
+    """Connect once, subscribe, and record until the connection ends.
+
+    The callback is invoked once, after the first actual l2_data message
+    is received and recorded. A successful socket connection or heartbeat
+    does not count as receiving market data.
+    """
     async with websockets.connect(
         WS_URL,
         max_size=10 * 1024 * 1024,
@@ -56,12 +61,8 @@ async def connect_and_record(recorder, on_connected=None):
         logger.info("Connected to Coinbase Advanced Trade")
         print("Connected to Coinbase Advanced Trade!")
 
-        # A new connection starts a new market-data session. The replay
-        # engine must wait for the subsequent fresh snapshot to resynchronize.
+        # A new connection starts a new market-data session.
         recorder.write_connection_started()
-
-        if on_connected is not None:
-            on_connected()
 
         level2_subscription = {
             "type": "subscribe",
@@ -82,6 +83,7 @@ async def connect_and_record(recorder, on_connected=None):
         print("Recording market data. Press Ctrl+C to stop.\\n")
 
         sequence_detector = SequenceGapDetector()
+        received_first_market_data = False
 
         while True:
             raw_message = await websocket.recv()
@@ -92,15 +94,31 @@ async def connect_and_record(recorder, on_connected=None):
 
             if gap is not None:
                 previous, current = gap
+                channel = message.get("channel", "unknown")
+
                 logger.warning(
-                    "Sequence gap detected: %s -> %s",
+                    "Sequence gap detected on channel %s: %s -> %s",
+                    channel,
                     previous,
                     current,
                 )
                 print(
-                    f"WARNING: Sequence gap detected: "
+                    f"WARNING: Sequence gap on {channel}: "
                     f"{previous} -> {current}"
                 )
+
+            # Only actual Level 2 market data resets reconnect backoff.
+            # Heartbeats and subscription acknowledgements do not.
+            if (
+                not received_first_market_data
+                and message.get("channel") == "l2_data"
+            ):
+                received_first_market_data = True
+
+                logger.info("Received first BTC-USD Level 2 market-data message")
+
+                if on_first_market_data is not None:
+                    on_first_market_data()
 
 
 async def main():
@@ -116,7 +134,7 @@ async def main():
             try:
                 await connect_and_record(
                     recorder,
-                    on_connected=reset_reconnect_delay,
+                    on_first_market_data=reset_reconnect_delay,
                 )
 
             except (
@@ -137,6 +155,7 @@ async def main():
                 print(f"Reconnecting in {reconnect_delay} seconds...")
 
                 await asyncio.sleep(reconnect_delay)
+
                 reconnect_delay = min(
                     reconnect_delay * 2,
                     MAX_RECONNECT_DELAY,

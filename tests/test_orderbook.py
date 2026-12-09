@@ -1,3 +1,4 @@
+
 from datetime import datetime, timezone
 from decimal import Decimal
 
@@ -72,6 +73,102 @@ def test_limit_sell_partial_fill():
     assert len(trades) == 1
     assert trades[0].quantity == 2
     assert book.asks[10_000].total_quantity() == 3
+
+
+def test_buy_limit_executes_at_resting_ask_price():
+    book = OrderBook()
+    book.add_limit_order(Order(1, "sell", 100, 2))
+
+    incoming = Order(2, "buy", 105, 2)
+    trades = book.add_limit_order(incoming)
+
+    assert len(trades) == 1
+    assert trades[0].price == Decimal("100.00")
+    assert trades[0].buy_order_id == 2
+    assert trades[0].sell_order_id == 1
+
+
+def test_sell_limit_executes_at_resting_bid_price():
+    book = OrderBook()
+    book.add_limit_order(Order(1, "buy", 100, 2))
+
+    incoming = Order(2, "sell", 95, 2)
+    trades = book.add_limit_order(incoming)
+
+    assert len(trades) == 1
+    assert trades[0].price == Decimal("100.00")
+    assert trades[0].buy_order_id == 1
+    assert trades[0].sell_order_id == 2
+
+
+def test_buy_limit_respects_price_cap():
+    book = OrderBook()
+    book.add_limit_order(Order(1, "sell", 100, 2))
+
+    incoming = Order(2, "buy", 99, 2)
+    trades = book.add_limit_order(incoming)
+
+    assert trades == []
+    assert incoming.filled_quantity == 0
+    assert incoming.remaining_quantity == 2
+    assert incoming.status == "open"
+    assert book.best_bid() == Decimal("99.00")
+    assert book.best_ask() == Decimal("100.00")
+
+
+def test_sell_limit_respects_minimum_price():
+    book = OrderBook()
+    book.add_limit_order(Order(1, "buy", 100, 2))
+
+    incoming = Order(2, "sell", 101, 2)
+    trades = book.add_limit_order(incoming)
+
+    assert trades == []
+    assert incoming.filled_quantity == 0
+    assert incoming.remaining_quantity == 2
+    assert incoming.status == "open"
+    assert book.best_bid() == Decimal("100.00")
+    assert book.best_ask() == Decimal("101.00")
+
+
+@pytest.mark.parametrize(
+    "resting_side,incoming_side,resting_price,incoming_price",
+    [
+        ("sell", "buy", 100, 105),
+        ("buy", "sell", 100, 95),
+    ],
+)
+def test_exact_fill_completes_incoming_order(
+    resting_side,
+    incoming_side,
+    resting_price,
+    incoming_price,
+):
+    book = OrderBook()
+    resting = Order(1, resting_side, resting_price, 2)
+    incoming = Order(2, incoming_side, incoming_price, 2)
+
+    book.add_limit_order(resting)
+    trades = book.add_limit_order(incoming)
+
+    assert len(trades) == 1
+    assert trades[0].quantity == Decimal("2")
+    assert trades[0].price == Decimal("100.00")
+
+    assert incoming.filled_quantity == Decimal("2")
+    assert incoming.remaining_quantity == Decimal("0")
+    assert incoming.cancelled_quantity == Decimal("0")
+    assert incoming.status == "filled"
+
+    assert resting.filled_quantity == Decimal("2")
+    assert resting.remaining_quantity == Decimal("0")
+    assert resting.status == "filled"
+
+    assert incoming.order_id not in book.orders_by_id
+    assert resting.order_id not in book.orders_by_id
+    assert book.best_bid() is None
+    assert book.best_ask() is None
+    assert book.assert_invariants() is True
 
 
 @pytest.mark.parametrize("quantity", [-2, 0])
@@ -234,3 +331,12 @@ def test_spread_uses_integer_tick_difference():
     book.add_limit_order(Order(1, "buy", "100.01", 1))
     book.add_limit_order(Order(2, "sell", "100.03", 1))
     assert book.spread() == Decimal("0.02")
+
+def test_trade_is_hashable():
+    book = OrderBook()
+    book.add_limit_order(Order(1, "sell", 100, 1))
+
+    trade = book.add_market_order(Order(2, "buy", None, 1))[0]
+
+    assert isinstance(hash(trade), int)
+    assert trade in {trade}
