@@ -32,6 +32,28 @@ def test_sequence_gap_detector_rejects_non_integer_sequence():
         detector.observe({"sequence_num": "not-an-integer"})
 
 
+def test_sequence_gap_detector_tracks_sequence_across_channels():
+    detector = SequenceGapDetector()
+
+    l2_message = {
+        "channel": "l2_data",
+        "sequence_num": 100,
+    }
+    heartbeat = {
+        "channel": "heartbeats",
+        "sequence_num": 101,
+    }
+    next_l2_message = {
+        "channel": "l2_data",
+        "sequence_num": 102,
+    }
+
+    assert detector.observe(l2_message) is None
+    assert detector.observe(heartbeat) is None
+    assert detector.observe(next_l2_message) is None
+    assert detector.previous_sequence == 102
+
+
 class FakeRecorder:
     def __init__(self):
         self.records = []
