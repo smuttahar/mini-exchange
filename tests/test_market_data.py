@@ -1,4 +1,3 @@
-
 import asyncio
 import json
 
@@ -110,7 +109,39 @@ def test_connection_without_market_data_does_not_call_callback(monkeypatch):
 
     assert recorder.records == [("marker", None)]
     assert market_data_received == []
-    assert len(fake_websocket.sent) == 2
+    assert len(fake_websocket.sent) == 3
+
+
+def test_subscribes_to_level2_heartbeats_and_market_trades(monkeypatch):
+    fake_websocket = FakeWebSocket()
+
+    monkeypatch.setattr(
+        "src.market_data.websockets.connect",
+        lambda *args, **kwargs: fake_websocket,
+    )
+
+    recorder = FakeRecorder()
+
+    with pytest.raises(OSError, match="simulated connection loss"):
+        asyncio.run(connect_and_record(recorder))
+
+    assert fake_websocket.sent == [
+        {
+            "type": "subscribe",
+            "product_ids": ["BTC-USD"],
+            "channel": "level2",
+        },
+        {
+            "type": "subscribe",
+            "product_ids": ["BTC-USD"],
+            "channel": "heartbeats",
+        },
+        {
+            "type": "subscribe",
+            "product_ids": ["BTC-USD"],
+            "channel": "market_trades",
+        },
+    ]
 
 
 def test_heartbeat_does_not_call_callback(monkeypatch):
@@ -120,6 +151,38 @@ def test_heartbeat_does_not_call_callback(monkeypatch):
     })
 
     fake_websocket = FakeWebSocket([heartbeat])
+
+    monkeypatch.setattr(
+        "src.market_data.websockets.connect",
+        lambda *args, **kwargs: fake_websocket,
+    )
+
+    recorder = FakeRecorder()
+    market_data_received = []
+
+    def on_first_market_data():
+        market_data_received.append(True)
+
+    with pytest.raises(OSError, match="simulated connection loss"):
+        asyncio.run(
+            connect_and_record(
+                recorder,
+                on_first_market_data=on_first_market_data,
+            )
+        )
+
+    assert market_data_received == []
+    assert len(recorder.records) == 2
+
+
+def test_market_trade_does_not_call_l2_callback(monkeypatch):
+    market_trade = json.dumps({
+        "channel": "market_trades",
+        "sequence_num": 100,
+        "events": [],
+    })
+
+    fake_websocket = FakeWebSocket([market_trade])
 
     monkeypatch.setattr(
         "src.market_data.websockets.connect",

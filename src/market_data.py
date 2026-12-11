@@ -1,4 +1,3 @@
-
 import asyncio
 import json
 import logging
@@ -51,8 +50,9 @@ async def connect_and_record(recorder, on_first_market_data=None):
     """Connect once, subscribe, and record until the connection ends.
 
     The callback is invoked once, after the first actual l2_data message
-    is received and recorded. A successful socket connection or heartbeat
-    does not count as receiving market data.
+    is received and recorded. A successful socket connection, heartbeat,
+    subscription acknowledgement, or market-trade message does not count
+    as receiving Level 2 market data.
     """
     async with websockets.connect(
         WS_URL,
@@ -64,23 +64,32 @@ async def connect_and_record(recorder, on_first_market_data=None):
         # A new connection starts a new market-data session.
         recorder.write_connection_started()
 
-        level2_subscription = {
-            "type": "subscribe",
-            "product_ids": ["BTC-USD"],
-            "channel": "level2",
-        }
-        await websocket.send(json.dumps(level2_subscription))
+        subscriptions = [
+            {
+                "type": "subscribe",
+                "product_ids": ["BTC-USD"],
+                "channel": "level2",
+            },
+            {
+                "type": "subscribe",
+                "product_ids": ["BTC-USD"],
+                "channel": "heartbeats",
+            },
+            {
+                "type": "subscribe",
+                "product_ids": ["BTC-USD"],
+                "channel": "market_trades",
+            },
+        ]
 
-        heartbeat_subscription = {
-            "type": "subscribe",
-            "product_ids": ["BTC-USD"],
-            "channel": "heartbeats",
-        }
-        await websocket.send(json.dumps(heartbeat_subscription))
+        for subscription in subscriptions:
+            await websocket.send(json.dumps(subscription))
 
-        logger.info("Subscribed to BTC-USD Level 2 and heartbeats")
-        print("Subscribed to BTC-USD Level 2 and heartbeats.")
-        print("Recording market data. Press Ctrl+C to stop.\\n")
+        logger.info(
+            "Subscribed to BTC-USD Level 2, heartbeats, and market trades"
+        )
+        print("Subscribed to BTC-USD Level 2, heartbeats, and market trades.")
+        print("Recording market data. Press Ctrl+C to stop.\n")
 
         sequence_detector = SequenceGapDetector()
         received_first_market_data = False
@@ -108,7 +117,7 @@ async def connect_and_record(recorder, on_first_market_data=None):
                 )
 
             # Only actual Level 2 market data resets reconnect backoff.
-            # Heartbeats and subscription acknowledgements do not.
+            # Heartbeats, trades, and subscription acknowledgements do not.
             if (
                 not received_first_market_data
                 and message.get("channel") == "l2_data"
@@ -164,11 +173,11 @@ async def main():
     finally:
         recorder.close()
         logger.info("Recorder stopped")
-        print("\\nRecorder closed.")
+        print("\nRecorder closed.")
 
 
 if __name__ == "__main__":
     try:
         asyncio.run(main())
     except KeyboardInterrupt:
-        print("\\nDisconnected by user.")
+        print("\nDisconnected by user.")
