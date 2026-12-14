@@ -1,6 +1,9 @@
+
 import asyncio
 import json
 import logging
+import time
+from datetime import datetime
 from pathlib import Path
 
 import websockets
@@ -20,6 +23,19 @@ logger = logging.getLogger(__name__)
 
 WS_URL = "wss://advanced-trade-ws.coinbase.com"
 MAX_RECONNECT_DELAY = 60
+RECORD_QUEUE_MAXSIZE = 10_000
+
+METRICS_LOG_INTERVAL = 1_000
+
+_STOP_WRITER = object()
+
+
+class RecorderQueueFull(RuntimeError):
+    """Raised when the recording queue cannot accept another message."""
+
+
+class RecorderWriterError(RuntimeError):
+    """Raised when the background recording worker fails."""
 
 
 class SequenceGapDetector:
@@ -38,6 +54,7 @@ class SequenceGapDetector:
             raise ValueError("sequence_num must be an integer")
 
         gap = None
+
         if self.previous_sequence is not None:
             if current_sequence > self.previous_sequence + 1:
                 gap = (self.previous_sequence, current_sequence)
@@ -46,14 +63,167 @@ class SequenceGapDetector:
         return gap
 
 
-async def connect_and_record(recorder, on_first_market_data=None):
-    """Connect once, subscribe, and record until the connection ends.
+def enqueue_record(queue, record):
+    """Add a record without waiting or silently dropping it."""
+    try:
+        queue.put_nowait(record)
+    except asyncio.QueueFull as error:
+        raise RecorderQueueFull(
+            f"Recording queue is full "
+            f"(maximum size: {queue.maxsize}). "
+            "Stopping to avoid silently losing market data."
+        ) from error
 
-    The callback is invoked once, after the first actual l2_data message
-    is received and recorded. A successful socket connection, heartbeat,
-    subscription acknowledgement, or market-trade message does not count
-    as receiving Level 2 market data.
+
+async def writer_loop(queue, recorder, stats=None):
+    """Write queued records sequentially, outside the event-loop thread."""
+    if stats is None:
+        stats = {}
+
+    try:
+        while True:
+            record = await queue.get()
+
+            try:
+                if record is _STOP_WRITER:
+                    return
+
+                record_type, raw_message, received_at = record
+
+                write_started = time.perf_counter()
+
+                if record_type == "connection_started":
+                    await asyncio.to_thread(
+                        recorder.write_connection_started,
+                        received_at=received_at,
+                    )
+                elif record_type == "market_data":
+                    await asyncio.to_thread(
+                        recorder.write,
+                        raw_message,
+                        received_at=received_at,
+                    )
+                else:
+                    raise ValueError(
+                        f"Unknown queued record type: {record_type}"
+                    )
+
+                write_duration = time.perf_counter() - write_started
+
+                stats["messages_written"] = (
+                    stats.get("messages_written", 0) + 1
+                )
+                stats["max_write_seconds"] = max(
+                    stats.get("max_write_seconds", 0.0),
+                    write_duration,
+                )
+
+            finally:
+                queue.task_done()
+
+    except Exception as error:
+        raise RecorderWriterError(
+            "The background recording worker failed."
+        ) from error
+
+
+async def wait_until_written(queue, writer_task):
+    """Wait for queued records, while detecting writer failure."""
+    join_task = asyncio.create_task(queue.join())
+
+    try:
+        done, _ = await asyncio.wait(
+            {join_task, writer_task},
+            return_when=asyncio.FIRST_COMPLETED,
+        )
+
+        if writer_task in done:
+            await writer_task
+
+        await join_task
+
+    finally:
+        if not join_task.done():
+            join_task.cancel()
+            await asyncio.gather(
+                join_task,
+                return_exceptions=True,
+            )
+
+
+async def stop_writer(queue, writer_task):
+    """Stop the writer after all earlier records have been processed."""
+    if writer_task.done():
+        await writer_task
+        return
+
+    stop_task = asyncio.create_task(
+        queue.put(_STOP_WRITER)
+    )
+
+    try:
+        done, _ = await asyncio.wait(
+            {stop_task, writer_task},
+            return_when=asyncio.FIRST_COMPLETED,
+        )
+
+        if writer_task in done:
+            if not stop_task.done():
+                stop_task.cancel()
+                await asyncio.gather(
+                    stop_task,
+                    return_exceptions=True,
+                )
+
+            await writer_task
+
+        await stop_task
+        await writer_task
+
+    finally:
+        if not stop_task.done():
+            stop_task.cancel()
+            await asyncio.gather(
+                stop_task,
+                return_exceptions=True,
+            )
+
+
+def log_metrics(stats, queue):
+    """Log the current receiver and writer performance measurements."""
+    logger.info(
+        "Recorder metrics: received=%s, written=%s, "
+        "queue_size=%s, queue_high_water=%s, "
+        "max_receive_interval=%.6fs, max_write_duration=%.6fs",
+        stats.get("messages_received", 0),
+        stats.get("messages_written", 0),
+        queue.qsize(),
+        stats.get("queue_high_water", 0),
+        stats.get("max_receive_interval", 0.0),
+        stats.get("max_write_seconds", 0.0),
+    )
+
+
+async def connect_and_record(
+    recorder,
+    on_first_market_data=None,
+    queue_maxsize=RECORD_QUEUE_MAXSIZE,
+    received_at_clock=None,
+):
+    """Connect, receive messages, and record them through a background writer.
+
+    The receiver captures timestamps immediately after recv() completes.
+    The writer processes queued records in order, outside the event loop.
+
+    Queue overflow and writer failures stop recording explicitly.
     """
+    if queue_maxsize <= 0:
+        raise ValueError("queue_maxsize must be positive")
+
+    clock = received_at_clock or (
+        lambda: datetime.now().astimezone()
+    )
+
     async with websockets.connect(
         WS_URL,
         max_size=10 * 1024 * 1024,
@@ -61,73 +231,177 @@ async def connect_and_record(recorder, on_first_market_data=None):
         logger.info("Connected to Coinbase Advanced Trade")
         print("Connected to Coinbase Advanced Trade!")
 
-        # A new connection starts a new market-data session.
-        recorder.write_connection_started()
+        queue = asyncio.Queue(maxsize=queue_maxsize)
 
-        subscriptions = [
-            {
-                "type": "subscribe",
-                "product_ids": ["BTC-USD"],
-                "channel": "level2",
-            },
-            {
-                "type": "subscribe",
-                "product_ids": ["BTC-USD"],
-                "channel": "heartbeats",
-            },
-            {
-                "type": "subscribe",
-                "product_ids": ["BTC-USD"],
-                "channel": "market_trades",
-            },
-        ]
+        stats = {
+            "messages_received": 0,
+            "messages_written": 0,
+            "queue_high_water": 0,
+            "max_receive_interval": 0.0,
+            "max_write_seconds": 0.0,
+        }
 
-        for subscription in subscriptions:
-            await websocket.send(json.dumps(subscription))
-
-        logger.info(
-            "Subscribed to BTC-USD Level 2, heartbeats, and market trades"
+        writer_task = asyncio.create_task(
+            writer_loop(queue, recorder, stats)
         )
-        print("Subscribed to BTC-USD Level 2, heartbeats, and market trades.")
-        print("Recording market data. Press Ctrl+C to stop.\n")
 
-        sequence_detector = SequenceGapDetector()
-        received_first_market_data = False
+        receive_task = None
 
-        while True:
-            raw_message = await websocket.recv()
-            recorder.write(raw_message)
+        try:
+            connection_time = clock()
 
-            message = json.loads(raw_message)
-            gap = sequence_detector.observe(message)
+            enqueue_record(
+                queue,
+                ("connection_started", None, connection_time),
+            )
 
-            if gap is not None:
-                previous, current = gap
-                channel = message.get("channel", "unknown")
+            subscriptions = [
+                {
+                    "type": "subscribe",
+                    "product_ids": ["BTC-USD"],
+                    "channel": "level2",
+                },
+                {
+                    "type": "subscribe",
+                    "product_ids": ["BTC-USD"],
+                    "channel": "heartbeats",
+                },
+                {
+                    "type": "subscribe",
+                    "product_ids": ["BTC-USD"],
+                    "channel": "market_trades",
+                },
+            ]
 
-                logger.warning(
-                    "Sequence gap detected on channel %s: %s -> %s",
-                    channel,
-                    previous,
-                    current,
+            for subscription in subscriptions:
+                await websocket.send(json.dumps(subscription))
+
+            logger.info(
+                "Subscribed to BTC-USD Level 2, heartbeats, and market trades"
+            )
+
+            print(
+                "Subscribed to BTC-USD Level 2, heartbeats, "
+                "and market trades."
+            )
+            print("Recording market data. Press Ctrl+C to stop.\n")
+
+            sequence_detector = SequenceGapDetector()
+            received_first_market_data = False
+            previous_receive_monotonic = None
+
+            while True:
+                # Monitor the receiver and writer concurrently.
+                receive_task = asyncio.create_task(websocket.recv())
+
+                done, _ = await asyncio.wait(
+                    {receive_task, writer_task},
+                    return_when=asyncio.FIRST_COMPLETED,
                 )
-                print(
-                    f"WARNING: Sequence gap on {channel}: "
-                    f"{previous} -> {current}"
+
+                # A writer failure takes priority, even if recv()
+                # completed at approximately the same time.
+                if writer_task in done:
+                    if not receive_task.done():
+                        receive_task.cancel()
+                        await asyncio.gather(
+                            receive_task,
+                            return_exceptions=True,
+                        )
+
+                    receive_task = None
+
+                    await writer_task
+
+                    raise RecorderWriterError(
+                        "The recording writer stopped unexpectedly."
+                    )
+
+                raw_message = await receive_task
+                receive_task = None
+
+                # Capture receipt time before parsing or queueing.
+                received_at = clock()
+                receive_monotonic = time.monotonic()
+
+                if previous_receive_monotonic is not None:
+                    receive_interval = (
+                        receive_monotonic - previous_receive_monotonic
+                    )
+
+                    stats["max_receive_interval"] = max(
+                        stats["max_receive_interval"],
+                        receive_interval,
+                    )
+
+                previous_receive_monotonic = receive_monotonic
+
+                enqueue_record(
+                    queue,
+                    ("market_data", raw_message, received_at),
                 )
 
-            # Only actual Level 2 market data resets reconnect backoff.
-            # Heartbeats, trades, and subscription acknowledgements do not.
-            if (
-                not received_first_market_data
-                and message.get("channel") == "l2_data"
-            ):
-                received_first_market_data = True
+                stats["messages_received"] += 1
 
-                logger.info("Received first BTC-USD Level 2 market-data message")
+                stats["queue_high_water"] = max(
+                    stats["queue_high_water"],
+                    queue.qsize(),
+                )
 
-                if on_first_market_data is not None:
-                    on_first_market_data()
+                if (
+                    stats["messages_received"] % METRICS_LOG_INTERVAL
+                    == 0
+                ):
+                    log_metrics(stats, queue)
+
+                message = json.loads(raw_message)
+                gap = sequence_detector.observe(message)
+
+                if gap is not None:
+                    previous, current = gap
+                    channel = message.get("channel", "unknown")
+
+                    logger.warning(
+                        "Sequence gap detected on channel %s: %s -> %s",
+                        channel,
+                        previous,
+                        current,
+                    )
+
+                    print(
+                        f"WARNING: Sequence gap on {channel}: "
+                        f"{previous} -> {current}"
+                    )
+
+                if (
+                    not received_first_market_data
+                    and message.get("channel") == "l2_data"
+                ):
+                    received_first_market_data = True
+
+                    await wait_until_written(queue, writer_task)
+
+                    logger.info(
+                        "Received first BTC-USD Level 2 market-data message"
+                    )
+
+                    if on_first_market_data is not None:
+                        on_first_market_data()
+
+        finally:
+            # Cancel any outstanding WebSocket receive operation.
+            if receive_task is not None and not receive_task.done():
+                receive_task.cancel()
+
+                await asyncio.gather(
+                    receive_task,
+                    return_exceptions=True,
+                )
+
+            try:
+                await stop_writer(queue, writer_task)
+            finally:
+                log_metrics(stats, queue)
 
 
 async def main():
@@ -155,12 +429,14 @@ async def main():
                     "WebSocket connection failed or closed: %s",
                     error,
                 )
+
                 print(f"Connection lost: {error}")
 
                 logger.info(
                     "Reconnecting in %s seconds...",
                     reconnect_delay,
                 )
+
                 print(f"Reconnecting in {reconnect_delay} seconds...")
 
                 await asyncio.sleep(reconnect_delay)
