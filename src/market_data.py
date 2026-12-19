@@ -1,4 +1,3 @@
-
 import asyncio
 import json
 import logging
@@ -26,6 +25,7 @@ MAX_RECONNECT_DELAY = 60
 RECORD_QUEUE_MAXSIZE = 10_000
 
 METRICS_LOG_INTERVAL = 1_000
+EVENT_LOOP_LAG_CHECK_INTERVAL = 1.0
 
 _STOP_WRITER = object()
 
@@ -189,17 +189,60 @@ async def stop_writer(queue, writer_task):
             )
 
 
+async def event_loop_lag_monitor(
+    stats,
+    interval=EVENT_LOOP_LAG_CHECK_INTERVAL,
+):
+    """Measure delays in the event loop's execution of a periodic task.
+
+    This measures event-loop scheduling delay, not network latency.
+    """
+    if interval <= 0:
+        raise ValueError("event-loop lag interval must be positive")
+
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + interval
+
+    while True:
+        await asyncio.sleep(max(0.0, deadline - loop.time()))
+
+        now = loop.time()
+        lag = max(0.0, now - deadline)
+
+        stats["event_loop_lag_samples"] = (
+            stats.get("event_loop_lag_samples", 0) + 1
+        )
+        stats["max_event_loop_lag_seconds"] = max(
+            stats.get("max_event_loop_lag_seconds", 0.0),
+            lag,
+        )
+
+        # Avoid a burst of catch-up iterations after a long event-loop stall.
+        deadline += interval
+        if deadline <= now:
+            deadline = now + interval
+
+
 def log_metrics(stats, queue):
-    """Log the current receiver and writer performance measurements."""
+    """Log the current receiver, event-loop, and writer measurements."""
     logger.info(
         "Recorder metrics: received=%s, written=%s, "
         "queue_size=%s, queue_high_water=%s, "
-        "max_receive_interval=%.6fs, max_write_duration=%.6fs",
+        "max_receive_interval=%.6fs, "
+        "max_receive_wait=%.6fs, "
+        "max_processing_duration=%.6fs, "
+        "max_event_loop_lag=%.6fs, "
+        "event_loop_lag_samples=%s, "
+        "max_write_duration=%.6fs",
         stats.get("messages_received", 0),
         stats.get("messages_written", 0),
         queue.qsize(),
         stats.get("queue_high_water", 0),
         stats.get("max_receive_interval", 0.0),
+        stats.get("max_receive_wait_seconds", 0.0),
+        stats.get("max_processing_seconds", 0.0),
+        stats.get("max_event_loop_lag_seconds", 0.0),
+        stats.get("event_loop_lag_samples", 0),
         stats.get("max_write_seconds", 0.0),
     )
 
@@ -238,16 +281,25 @@ async def connect_and_record(
             "messages_written": 0,
             "queue_high_water": 0,
             "max_receive_interval": 0.0,
+            "max_receive_wait_seconds": 0.0,
+            "max_processing_seconds": 0.0,
+            "max_event_loop_lag_seconds": 0.0,
+            "event_loop_lag_samples": 0,
             "max_write_seconds": 0.0,
         }
 
         writer_task = asyncio.create_task(
             writer_loop(queue, recorder, stats)
         )
+        lag_monitor_task = None
 
         receive_task = None
 
         try:
+            lag_monitor_task = asyncio.create_task(
+                event_loop_lag_monitor(stats)
+            )
+
             connection_time = clock()
 
             enqueue_record(
@@ -289,9 +341,25 @@ async def connect_and_record(
             sequence_detector = SequenceGapDetector()
             received_first_market_data = False
             previous_receive_monotonic = None
+            previous_message_completed_monotonic = None
 
             while True:
-                # Monitor the receiver and writer concurrently.
+                # Time spent here since the previous message completed
+                # includes parsing, queueing, metrics, and any first-L2
+                # write wait performed during the previous iteration.
+                receive_started_monotonic = time.monotonic()
+
+                if previous_message_completed_monotonic is not None:
+                    processing_duration = (
+                        receive_started_monotonic
+                        - previous_message_completed_monotonic
+                    )
+                    stats["max_processing_seconds"] = max(
+                        stats["max_processing_seconds"],
+                        processing_duration,
+                    )
+
+                # Measure the full wait for this recv() operation.
                 receive_task = asyncio.create_task(websocket.recv())
 
                 done, _ = await asyncio.wait(
@@ -320,13 +388,23 @@ async def connect_and_record(
                 raw_message = await receive_task
                 receive_task = None
 
-                # Capture receipt time before parsing or queueing.
+                receive_completed_monotonic = time.monotonic()
+                receive_wait_duration = (
+                    receive_completed_monotonic
+                    - receive_started_monotonic
+                )
+                stats["max_receive_wait_seconds"] = max(
+                    stats["max_receive_wait_seconds"],
+                    receive_wait_duration,
+                )
+
+                # Capture wall-clock receipt time immediately after recv().
                 received_at = clock()
-                receive_monotonic = time.monotonic()
 
                 if previous_receive_monotonic is not None:
                     receive_interval = (
-                        receive_monotonic - previous_receive_monotonic
+                        receive_completed_monotonic
+                        - previous_receive_monotonic
                     )
 
                     stats["max_receive_interval"] = max(
@@ -334,7 +412,12 @@ async def connect_and_record(
                         receive_interval,
                     )
 
-                previous_receive_monotonic = receive_monotonic
+                previous_receive_monotonic = (
+                    receive_completed_monotonic
+                )
+                previous_message_completed_monotonic = (
+                    receive_completed_monotonic
+                )
 
                 enqueue_record(
                     queue,
@@ -389,6 +472,14 @@ async def connect_and_record(
                         on_first_market_data()
 
         finally:
+            # Stop the diagnostic task without affecting the recorder writer.
+            if lag_monitor_task is not None:
+                lag_monitor_task.cancel()
+                await asyncio.gather(
+                    lag_monitor_task,
+                    return_exceptions=True,
+                )
+
             # Cancel any outstanding WebSocket receive operation.
             if receive_task is not None and not receive_task.done():
                 receive_task.cancel()
